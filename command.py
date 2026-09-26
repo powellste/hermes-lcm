@@ -48,7 +48,7 @@ from .presets import (
     suggest_preset_for_engine,
     unsupported_runtime_fields_text,
 )
-from .maintenance import backup_database, rotate_backup_database
+from .maintenance import backup_database, cleanup_old_backups, rotate_backup_database
 from .assertion_rebuild import rebuild_assertions
 from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
 from . import rollup_builder
@@ -2036,6 +2036,91 @@ def _doctor_clean_apply_text(engine) -> str:
         f"lifecycle_rows_skipped: {deleted['lifecycle_skipped']}",
         "note: backup created before cleanup apply",
     ])
+
+
+def _doctor_retention_apply_text(engine) -> str:
+    """Apply message/node age retention: prune, backup-rotate, and optionally
+    VACUUM the database.
+
+    Safety-gated by ``doctor_retention_apply_enabled`` in the LCM config.
+    Before deleting anything a timestamped backup plus a rolling rotate-latest
+    snapshot are created. After the prune, old timestamped backups are rotated
+    per ``backup_keep_count``, and a VACUUM runs if ``vacuum_enabled`` is
+    true.
+    """
+    if not getattr(getattr(engine, "_config", None), "doctor_retention_apply_enabled", False):
+        return "\n".join([
+            "LCM doctor retention apply",
+            "status: disabled",
+            "note: set lcm.doctor_retention_apply_enabled=true or",
+            "    LCM_DOCTOR_RETENTION_APPLY_ENABLED=true to enable",
+        ])
+
+    config = engine._config
+    message_max_age_hours = getattr(config, "message_max_age_hours", 72.0)
+    node_max_age_hours = getattr(config, "node_max_age_hours", 24.0)
+    backup_keep_count = getattr(config, "backup_keep_count", 7)
+    vacuum_enabled = getattr(config, "vacuum_enabled", False)
+
+    # --- 1. Safety: backup before any destructive operation ---
+    backup = backup_database(engine)
+    if not backup.get("ok", False):
+        return "\n".join([
+            "LCM doctor retention apply",
+            "status: error",
+            f"error: pre-apply backup failed: {backup.get('error', 'unknown')}",
+        ])
+    # Also update the rolling rotate-latest snapshot.
+    rotate_backup_database(engine)
+
+    # --- 2. Apply retention prune ---
+    try:
+        result = engine._store.apply_retention(
+            message_max_age_hours=message_max_age_hours,
+            node_max_age_hours=node_max_age_hours,
+        )
+    except sqlite3.Error as exc:
+        return "\n".join([
+            "LCM doctor retention apply",
+            "status: error",
+            f"database_path: {backup['db_path']}",
+            f"backup_path: {backup['backup_path']}",
+            f"backup_size: {_fmt_size(int(backup['backup_size']))}",
+            f"error: retention apply failed: {exc}",
+            "note: restore from the backup if you need to recover pruned data",
+        ])
+
+    # --- 3. Clean up old timestamped backups ---
+    cleanup_result = cleanup_old_backups(engine, keep_count=backup_keep_count)
+
+    # --- 4. Optional VACUUM ---
+    vacuum_result = engine._store.vacuum(enabled=vacuum_enabled)
+
+    lines = [
+        "LCM doctor retention apply",
+        "status: ok",
+        f"database_path: {backup['db_path']}",
+        f"backup_path: {backup['backup_path']}",
+        f"backup_size: {_fmt_size(int(backup['backup_size']))}",
+        f"message_max_age_hours: {message_max_age_hours}",
+        f"node_max_age_hours: {node_max_age_hours}",
+        f"messages_deleted: {result.get('messages_deleted', 0)}",
+        f"nodes_deleted: {result.get('nodes_deleted', 0)}",
+    ]
+
+    # Backup rotation summary
+    if cleanup_result.get("ok", False):
+        kept = len(cleanup_result.get("remaining", []))
+        deleted_count = len(cleanup_result.get("deleted", []))
+        lines.append(f"old_backups_kept: {backup_keep_count} (removed {deleted_count})")
+    else:
+        lines.append(f"backup_rotation: {cleanup_result.get('note', 'no-op')}")
+
+    # Vacuum summary
+    lines.append(f"vacuum: {vacuum_result['note']}")
+
+    lines.append("note: backup created before retention apply; old backups rotated")
+    return "\n".join(lines)
 
 
 def _doctor_clean_lifecycle_text(engine) -> str:
@@ -5015,6 +5100,8 @@ def handle_lcm_command(raw_args: str | None, engine) -> str:
             return _doctor_source_text(engine)
         if len(rest) == 1 and rest[0].lower() == "retention":
             return _doctor_retention_text(engine)
+        if len(rest) == 2 and rest[0].lower() == "retention" and rest[1].lower() == "apply":
+            return _doctor_retention_apply_text(engine)
         if len(rest) == 2 and rest[0].lower() == "clean" and rest[1].lower() == "apply":
             return _doctor_clean_apply_text(engine)
         if len(rest) == 2 and rest[0].lower() == "clean" and rest[1].lower() == "lifecycle":
@@ -5034,7 +5121,7 @@ def handle_lcm_command(raw_args: str | None, engine) -> str:
             return _doctor_repair_schema_stamp_apply_text(engine)
         if len(rest) == 2 and rest[0].lower() == "source" and rest[1].lower() == "apply":
             return _doctor_source_apply_text(engine)
-        return _help_text("`/lcm doctor` currently supports `clean`, `clean apply`, `clean lifecycle`, `clean lifecycle apply`, `repair`, `repair apply`, `repair schema-stamp`, `repair schema-stamp apply`, `source`, `source apply`, and `retention` as extra subcommands.")
+        return _help_text("`/lcm doctor` currently supports `clean`, `clean apply`, `clean lifecycle`, `clean lifecycle apply`, `repair`, `repair apply`, `repair schema-stamp`, `repair schema-stamp apply`, `source`, `source apply`, `retention`, and `retention apply` as extra subcommands.")
 
     if head == "backup":
         if rest:

@@ -2980,6 +2980,62 @@ class TestMessageStore:
         store.close()
 
 
+    def test_apply_retention_removes_expired_messages_and_nodes(self, store):
+        session_id = "retention-test"
+        now = time.time()
+
+        # Fresh messages (should survive)
+        for i in range(3):
+            store.append(session_id, {"role": "user", "content": f"fresh-{i}"}, token_estimate=1)
+
+        # Old message backdated past 72h
+        sid_old = store.append(
+            session_id, {"role": "user", "content": "old-message"}, token_estimate=1
+        )
+        store._conn.execute(
+            "UPDATE messages SET timestamp = ? WHERE store_id = ?",
+            (now - 80 * 3600, sid_old),
+        )
+        store._conn.commit()
+
+        # Also initialize the summary_nodes table (needed by apply_retention)
+        from hermes_lcm.dag import SummaryDAG
+        dag = SummaryDAG(str(store.db_path))
+        dag.close()
+
+        deleted = store.apply_retention(message_max_age_hours=72.0, node_max_age_hours=24.0)
+        assert deleted["messages_deleted"] >= 1
+        assert deleted["nodes_deleted"] == 0
+
+        # Fresh messages survive (3 appended minus 1 deleted = 2 remain)
+        remaining = store._conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()[0]
+        assert remaining == 3  # 3 fresh survive, only the old one deleted
+
+    def test_vacuum_produces_valid_database(self, store):
+        """Vacuum should succeed and not corrupt the database."""
+        # Basic vacuum on an empty store
+        store.vacuum()
+        qc = store._conn.execute("PRAGMA quick_check").fetchone()[0]
+        assert qc == "ok", f"quick_check failed: {qc!r}"
+
+        # Vacuum after data + delete
+        for i in range(10):
+            store.append("v-test", {"role": "user", "content": f"data-{i}"}, token_estimate=1)
+        store._conn.execute("DELETE FROM messages")
+        store._conn.commit()
+        store.vacuum()
+
+        qc = store._conn.execute("PRAGMA quick_check").fetchone()[0]
+        assert qc == "ok", f"quick_check failed after vacuum with data: {qc!r}"
+
+        # Can still append after vacuum
+        sid = store.append("v-test", {"role": "user", "content": "after-vacuum"}, token_estimate=1)
+        assert store.get(sid)["content"] == "after-vacuum"
+
+
 class TestLifecycleStateStore:
     def test_init_creates_lifecycle_state_table(self, tmp_path):
         state = LifecycleStateStore(tmp_path / "lifecycle.db")

@@ -12,6 +12,7 @@ from __future__ import annotations
 from datetime import datetime
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 from typing import Any
@@ -172,4 +173,58 @@ def rotate_backup_database(engine) -> dict[str, Any]:
         "db_path": db_path,
         "backup_path": backup_path,
         "backup_size": backup_size,
+    }
+
+
+def cleanup_old_backups(engine, keep_count: int = 7) -> dict[str, Any]:
+    """Remove old timestamped backup files, keeping only the *keep_count*
+    most recent files that follow the ``lcm-YYYYMMDD_HHMMSS.sqlite3`` naming
+    convention.
+
+    Only files matching the timestamped backup pattern are counted toward the
+    keep quota; the rolling ``rotate-latest`` slot is never deleted and is
+    excluded from the count. After cleanup a dict is returned with the
+    deleted file list and the remaining files.
+    """
+    db_path = Path(engine._store.db_path)
+    backup_dir = engine.backup_dir()
+
+    if not backup_dir.is_dir():
+        return {
+            "ok": False,
+            "backup_dir": backup_dir,
+            "deleted": [],
+            "remaining": [],
+            "note": "backup directory does not exist",
+        }
+
+    # Only match timestamped LCM backups (not the rolling rotate-latest file).
+    pattern = re.compile(
+        rf"^{re.escape(db_path.stem)}-\d{{8}}_\d{{6}}\.sqlite3$"
+    )
+    candidates: list[Path] = []
+    for p in backup_dir.iterdir():
+        if p.is_file() and pattern.match(p.name):
+            candidates.append(p)
+
+    # Sort most recent first by mtime.
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+
+    to_delete = candidates[keep_count:]  # keep N, delete the rest
+    remaining = candidates[:keep_count]
+
+    deleted: list[str] = []
+    for p in to_delete:
+        try:
+            p.unlink()
+            deleted.append(p.name)
+        except OSError as exc:
+            deleted.append(f"{p.name} (failed: {exc})")
+
+    return {
+        "ok": True,
+        "backup_dir": backup_dir,
+        "keep_count": keep_count,
+        "deleted": deleted,
+        "remaining": [p.name for p in remaining],
     }

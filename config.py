@@ -199,7 +199,15 @@ def _load_hermes_config_yaml() -> dict[str, Any]:
     return root
 
 
-_SUPPORTED_LCM_CONFIG_YAML_KEYS = {"context_threshold"}
+_SUPPORTED_LCM_CONFIG_YAML_KEYS = {
+    "context_threshold",
+    "retention_days",
+    "message_max_age_hours",
+    "node_max_age_hours",
+    "backup_keep_count",
+    "vacuum_enabled",
+    "doctor_retention_apply_enabled",
+}
 
 
 def _ignored_lcm_config_yaml_keys(cfg: dict[str, Any] | None = None) -> list[str]:
@@ -409,6 +417,12 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("rollup_aggregate_max_tokens", "LCM_ROLLUP_AGGREGATE_MAX_TOKENS", int),
     _EnvFieldSpec("rollup_builds_per_pass", "LCM_ROLLUP_BUILDS_PER_PASS", int),
     _EnvFieldSpec("rollup_maintenance_budget_ms", "LCM_ROLLUP_MAINTENANCE_BUDGET_MS", int),
+    _EnvFieldSpec("doctor_retention_apply_enabled", "LCM_DOCTOR_RETENTION_APPLY_ENABLED", bool),
+    _EnvFieldSpec("retention_days", "LCM_RETENTION_DAYS", int),
+    _EnvFieldSpec("message_max_age_hours", "LCM_MESSAGE_MAX_AGE_HOURS", float),
+    _EnvFieldSpec("node_max_age_hours", "LCM_NODE_MAX_AGE_HOURS", float),
+    _EnvFieldSpec("backup_keep_count", "LCM_BACKUP_KEEP_COUNT", int),
+    _EnvFieldSpec("vacuum_enabled", "LCM_VACUUM_ENABLED", bool),
 )
 
 _PARSER_BY_TYPE = {
@@ -742,6 +756,21 @@ class LCMConfig:
     new_session_retain_depth: int = 2
     # Safety gate: destructive `/lcm doctor clean apply` workflow is disabled by default.
     doctor_clean_apply_enabled: bool = False
+    # Safety gate: destructive `/lcm doctor retention apply` workflow is disabled by default.
+    doctor_retention_apply_enabled: bool = False
+
+    # -- Database maintenance (retention, backup rotation, vacuum) ---
+    # Max age (in days) before a stored session is eligible for retention pruning.
+    retention_days: int = 90
+    # Per-message age cap in hours (overrides retention_days for individual messages).
+    message_max_age_hours: float = 72.0
+    # Per-node age cap in hours (overrides retention_days for individual summary nodes).
+    node_max_age_hours: float = 24.0
+    # How many recent timestamped backup snapshots to keep during rotation.
+    backup_keep_count: int = 7
+    # Opt-in SQLite VACUUM after a retention prune. Off by default because VACUUM
+    # rewrites the entire database file and can cause significant I/O on large DBs.
+    vacuum_enabled: bool = False
 
     # -- Lifecycle GC ---
     # Enables automatic pruning of lifecycle rows for sessions that never
@@ -840,6 +869,34 @@ class LCMConfig:
             default_source=summary_timeout_source,
         )
         _record("summary_timeout_ms", source, warning)
+
+        # -- Apply lcm: section from config.yaml as field-level defaults ---
+        # The uniform env-override loop below runs after this, so a set env
+        # variable still wins over a yaml value.  _load_hermes_config_yaml is
+        # cached (module-level), so calling it again is cheap.
+        _yaml_to_field: dict[str, tuple[str, type]] = {
+            "retention_days": ("retention_days", int),
+            "message_max_age_hours": ("message_max_age_hours", float),
+            "node_max_age_hours": ("node_max_age_hours", float),
+            "backup_keep_count": ("backup_keep_count", int),
+            "vacuum_enabled": ("vacuum_enabled", bool),
+            "doctor_retention_apply_enabled": ("doctor_retention_apply_enabled", bool),
+        }
+        yaml_cfg = _load_hermes_config_yaml()
+        lcm_yaml = yaml_cfg.get("lcm") if isinstance(yaml_cfg, dict) else None
+        if isinstance(lcm_yaml, dict):
+            for yaml_key, (field_name, py_type) in _yaml_to_field.items():
+                yaml_val = lcm_yaml.get(yaml_key)
+                if yaml_val is not None:
+                    try:
+                        typed = py_type(yaml_val)
+                    except (TypeError, ValueError):
+                        config_source_warnings.append(
+                            f"lcm.{yaml_key}: could not parse {yaml_val!r} as {py_type.__name__}, ignoring"
+                        )
+                        continue
+                    setattr(c, field_name, typed)
+                    _record(field_name, "config.yaml (lcm block)")
 
         # Every other scalar LCM_* override is applied uniformly from the spec.
         for spec in ENV_FIELD_SPECS:

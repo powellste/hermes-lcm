@@ -1036,7 +1036,7 @@ def test_lcm_help_on_unknown_subcommand(engine):
 def test_lcm_doctor_clean_rejects_unknown_extra_args(engine):
     result = handle_lcm_command("doctor clean foo", engine)
 
-    assert "currently supports `clean`, `clean apply`, `clean lifecycle`, `clean lifecycle apply`, `repair`, `repair apply`, `repair schema-stamp`, `repair schema-stamp apply`, `source`, `source apply`, and `retention`" in result
+    assert "currently supports `clean`, `clean apply`, `clean lifecycle`, `clean lifecycle apply`, `repair`, `repair apply`, `repair schema-stamp`, `repair schema-stamp apply`, `source`, `source apply`, `retention`, and `retention apply`" in result
     assert "/lcm doctor clean apply" in result
     assert "/lcm doctor clean lifecycle" in result
     assert "/lcm doctor clean lifecycle apply" in result
@@ -1378,6 +1378,13 @@ def test_lcm_doctor_retention_keeps_stale_sessions_visible_when_list_is_truncate
     assert "sessions_analyzed: 0" in result
     assert "stale-small" not in result
     assert "result: no stored sessions found for retention analysis" in result
+
+
+def test_lcm_doctor_retention_apply_is_disabled_by_default(engine):
+    result = handle_lcm_command("doctor retention apply", engine)
+    assert "LCM doctor retention apply" in result
+    assert "status: disabled" in result
+    assert "LCM_DOCTOR_RETENTION_APPLY_ENABLED" in result
 
 
 def test_lcm_doctor_clean_reports_pattern_matched_junk_candidates(tmp_path):

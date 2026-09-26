@@ -1015,6 +1015,87 @@ class MessageStore:
             (session_id,),
         ).fetchall()
 
+    def apply_retention(
+        self,
+        message_max_age_hours: float,
+        node_max_age_hours: float,
+    ) -> dict[str, int]:
+        """Prune messages older than *message_max_age_hours* and summary
+        nodes older than *node_max_age_hours* from the shared database.
+
+        Operates on ``engine._store.connection`` so store, DAG, and lifecycle
+        tables are cleaned in one transaction.  FTS auto-delete triggers on
+        ``messages`` and ``summary_nodes`` cascade the deletes to FTS indexes.
+
+        Returns a dict with ``messages_deleted`` and ``nodes_deleted`` counts.
+        The caller is responsible for creating a safety backup before calling
+        this method.
+        """
+        now = time.time()
+        message_cutoff = now - message_max_age_hours * 3600.0
+        node_cutoff = now - node_max_age_hours * 3600.0
+
+        with self._write_lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+
+            msg_cur = self._conn.execute(
+                "DELETE FROM messages WHERE timestamp < ?",
+                (message_cutoff,),
+            )
+            messages_deleted = msg_cur.rowcount if msg_cur.rowcount is not None else 0
+
+            node_cur = self._conn.execute(
+                "DELETE FROM summary_nodes WHERE created_at < ?",
+                (node_cutoff,),
+            )
+            nodes_deleted = node_cur.rowcount if node_cur.rowcount is not None else 0
+
+            self._conn.commit()
+
+        return {
+            "messages_deleted": int(messages_deleted),
+            "nodes_deleted": int(nodes_deleted),
+        }
+
+    def vacuum(self, enabled: bool = False) -> dict[str, Any]:
+        """Run SQLite VACUUM to reclaim space after a retention prune.
+
+        When *enabled* is ``True``, the full VACUUM is executed on the
+        database.  VACUUM rewrites the entire file and requires exclusive
+        access; it should only be run during low-activity windows.
+
+        Returns a dict with ``ok`` (bool), ``before_bytes``, ``after_bytes``,
+        and ``note`` fields.  When *enabled* is ``False`` the result is a
+        no-op with ``ok=False`` and a descriptive note.
+        """
+        if not enabled:
+            return {
+                "ok": False,
+                "before_bytes": 0,
+                "after_bytes": 0,
+                "note": "VACUUM is disabled; set lcm.vacuum_enabled=true to enable",
+            }
+
+        try:
+            before = self.db_path.stat().st_size
+        except OSError:
+            before = 0
+
+        with self._write_lock, self._conn:
+            self._conn.execute("VACUUM")
+
+        try:
+            after = self.db_path.stat().st_size
+        except OSError:
+            after = 0
+
+        return {
+            "ok": True,
+            "before_bytes": before,
+            "after_bytes": after,
+            "note": f"VACUUM completed: {before:,} -> {after:,} bytes",
+        }
+
     def get_source_normalization_plan(self) -> Dict[str, Any]:
         """Return a dry-run plan for normalizing legacy blank source values."""
         stats_before = self.get_source_stats()
