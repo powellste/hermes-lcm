@@ -7220,6 +7220,16 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         Two knobs can constrain the assembled active context:
         - max_assembly_tokens: explicit hard cap
         - reserve_tokens_floor: keep headroom inside context_length
+
+        When neither is configured, a window-derived fallback applies:
+        context_length - window_reserve_tokens (kanban t_b4715984). Without it
+        ``_should_force_overflow_recovery`` never fires when the knobs are unset,
+        so short giant-message sessions reached the provider hard window with
+        every compaction pass a silent no-op ("no eligible raw backlog outside
+        fresh tail") and no truncation fallback. The fallback activates the
+        forced-overflow machinery (full partial-leaf compaction + assembly
+        guardrail truncation) in the window death zone. Set
+        window_reserve_tokens=0 to restore the legacy no-cap default.
         """
         caps: list[int] = []
 
@@ -7236,6 +7246,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     self._config.reserve_tokens_floor,
                     self.context_length,
                 )
+
+        if not caps and self.context_length > 0 and self._config.window_reserve_tokens > 0:
+            fallback_cap = self.context_length - self._config.window_reserve_tokens
+            if fallback_cap > 0:
+                caps.append(fallback_cap)
 
         if not caps:
             return None

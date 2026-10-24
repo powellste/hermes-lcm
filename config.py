@@ -336,6 +336,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("l3_truncate_tokens", "LCM_L3_TRUNCATE_TOKENS", int),
     _EnvFieldSpec("max_assembly_tokens", "LCM_MAX_ASSEMBLY_TOKENS", int),
     _EnvFieldSpec("reserve_tokens_floor", "LCM_RESERVE_TOKENS_FLOOR", int),
+    _EnvFieldSpec("window_reserve_tokens", "LCM_WINDOW_RESERVE_TOKENS", int),
     _EnvFieldSpec("custom_instructions", "LCM_CUSTOM_INSTRUCTIONS", str),
     _EnvFieldSpec("extraction_enabled", "LCM_EXTRACTION_ENABLED", bool),
     _EnvFieldSpec("extraction_model", "LCM_EXTRACTION_MODEL", str),
@@ -513,6 +514,14 @@ class LCMConfig:
     # Reserve this many tokens from the model context window before assembly
     # (0 = disabled). Effective cap becomes context_length - reserve_tokens_floor.
     reserve_tokens_floor: int = 0
+    # Window-derived fallback assembly reserve (kanban t_b4715984). When neither
+    # max_assembly_tokens nor reserve_tokens_floor is configured, the effective
+    # assembly cap falls back to context_length - window_reserve_tokens so the
+    # forced-overflow recovery machinery (partial-leaf compaction + assembly
+    # truncation) activates in the window death zone instead of letting the
+    # session hit the provider hard limit. 0 disables the fallback and restores
+    # the legacy "no cap unless configured" behavior.
+    window_reserve_tokens: int = 8_192
 
     # -- Session and message filtering ---
     # Sessions to exclude from LCM storage entirely.

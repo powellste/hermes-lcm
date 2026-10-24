@@ -163,9 +163,12 @@ class CompactionMixin:
             if self._compression_boundary_cooldown_active():
                 return False
             if pre_ingest_placeholder_ambiguous_noop:
-                self._last_compression_status = "noop"
-                self._last_compression_noop_reason = pre_ingest_noop_reason
-                logger.info("LCM preflight compression no-op: %s", pre_ingest_noop_reason)
+                self._log_compaction_noop(
+                    pre_ingest_noop_reason,
+                    log_prefix="LCM preflight compression no-op",
+                    messages=replay_messages,
+                    observed_tokens=replay_rough,
+                )
                 return False
             eligible, reason = self._leaf_compaction_candidate_status(
                 replay_messages,
@@ -182,9 +185,12 @@ class CompactionMixin:
             if self.threshold_tokens > 0 and replay_rough >= self.threshold_tokens:
                 if self._should_run_deferred_maintenance(replay_messages, observed_tokens=replay_rough):
                     return self._mark_preflight_compression_requested()
-                self._last_compression_status = "noop"
-                self._last_compression_noop_reason = reason
-                logger.info("LCM preflight compression no-op: %s", reason)
+                self._log_compaction_noop(
+                    reason,
+                    log_prefix="LCM preflight compression no-op",
+                    messages=replay_messages,
+                    observed_tokens=replay_rough,
+                )
                 return False
             self._refresh_raw_backlog_debt(replay_messages, observed_tokens=replay_rough)
             if self._should_run_deferred_maintenance(replay_messages, observed_tokens=replay_rough):
@@ -196,9 +202,12 @@ class CompactionMixin:
             return self._mark_preflight_compression_requested()
         if self.threshold_tokens > 0 and rough >= self.threshold_tokens:
             if pre_ingest_placeholder_ambiguous_noop:
-                self._last_compression_status = "noop"
-                self._last_compression_noop_reason = pre_ingest_noop_reason
-                logger.info("LCM preflight compression no-op: %s", pre_ingest_noop_reason)
+                self._log_compaction_noop(
+                    pre_ingest_noop_reason,
+                    log_prefix="LCM preflight compression no-op",
+                    messages=messages,
+                    observed_tokens=rough,
+                )
                 return False
             eligible, reason = self._leaf_compaction_candidate_status(
                 messages,
@@ -210,9 +219,12 @@ class CompactionMixin:
                 return self._mark_preflight_compression_requested()
             if self._should_run_deferred_maintenance(messages, observed_tokens=rough):
                 return self._mark_preflight_compression_requested()
-            self._last_compression_status = "noop"
-            self._last_compression_noop_reason = reason
-            logger.info("LCM preflight compression no-op: %s", reason)
+            self._log_compaction_noop(
+                reason,
+                log_prefix="LCM preflight compression no-op",
+                messages=messages,
+                observed_tokens=rough,
+            )
             return False
         self._refresh_raw_backlog_debt(messages, observed_tokens=rough)
         if self._should_run_deferred_maintenance(messages, observed_tokens=rough):
@@ -339,6 +351,54 @@ class CompactionMixin:
         if raw_tokens_outside_tail < working_leaf_chunk_tokens:
             return False, "raw backlog outside fresh tail is below leaf chunk threshold"
         return True, "eligible raw backlog outside fresh tail"
+
+    def _log_compaction_noop(
+        self,
+        noop_reason: str,
+        *,
+        log_prefix: str = "LCM compression no-op",
+        messages: Optional[List[Dict[str, Any]]] = None,
+        observed_tokens: Optional[int] = None,
+    ) -> None:
+        """Record and log a compaction no-op, loudly when the session is dying.
+
+        Silent INFO no-ops hid the worker-session deaths behind kanban
+        t_b4715984 for seven dispatch attempts: every pass answered
+        "no eligible raw backlog outside fresh tail" while the prompt climbed
+        into the hard window. A no-op logged while the session is at or over the
+        effective assembly cap is escalated to a WARNING carrying the numbers
+        that explain why compaction could not shrink the session (fresh-tail
+        size vs backlog vs leaf chunk).
+        """
+        self._last_compression_status = "noop"
+        self._last_compression_noop_reason = noop_reason
+        rough = observed_tokens if observed_tokens is not None and observed_tokens > 0 else 0
+        if not rough and messages:
+            rough = count_messages_tokens(messages)
+        assembly_cap = self._effective_assembly_token_cap()
+        if assembly_cap is not None and rough >= assembly_cap:
+            tail_count = 0
+            tail_tokens = 0
+            if messages:
+                boundary = self._fresh_tail_boundary(messages)
+                tail_count = boundary.count
+                tail_tokens = boundary.tokens
+            logger.warning(
+                "%s while over the assembly cap (%d tokens >= cap %d): %s "
+                "[messages=%d, fresh_tail=%d messages/%d tokens, leaf_chunk=%d tokens] "
+                "— compaction cannot shrink this session; the forced-overflow "
+                "assembly truncation is the only remaining lever",
+                log_prefix,
+                rough,
+                assembly_cap,
+                noop_reason,
+                len(messages) if messages else 0,
+                tail_count,
+                tail_tokens,
+                self._config.leaf_chunk_tokens,
+            )
+        else:
+            logger.info("%s: %s", log_prefix, noop_reason)
 
     def _working_leaf_chunk_tokens(self, raw_tokens_outside_tail: int) -> int:
         base = max(1, self._config.leaf_chunk_tokens)
@@ -965,9 +1025,11 @@ class CompactionMixin:
                     # written. Keep the cursor aligned with the returned context
                     # so the next appended turn is ingested instead of skipped.
                     self._ingest_cursor = len(sanitized_messages)
-                self._last_compression_status = "noop"
-                self._last_compression_noop_reason = noop_reason
-                logger.info("LCM compression no-op: %s", noop_reason)
+                self._log_compaction_noop(
+                    noop_reason,
+                    messages=sanitized_messages,
+                    observed_tokens=observed_prompt_tokens,
+                )
             if threshold_full_sweep_active:
                 duration_ms = (time.perf_counter() - _compress_started) * 1000.0
                 self._last_threshold_full_sweep = {
