@@ -7214,6 +7214,23 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         overhead_tokens = max(0, observed_tokens - message_tokens)
         return max(1, assembly_cap - overhead_tokens)
 
+    def _assumed_context_window(self) -> int:
+        """Model window to use when the host never told us (t_f5e17a6c)."""
+        configured = int(getattr(self._config, "assumed_context_length", 0) or 0)
+        if configured > 0:
+            return configured
+        try:
+            from lcm_plugin.config import _load_hermes_config_yaml
+            cfg = _load_hermes_config_yaml() or {}
+            model_cfg = cfg.get("model") if isinstance(cfg, dict) else None
+            if isinstance(model_cfg, dict):
+                value = model_cfg.get("context_length")
+                if isinstance(value, (int, float)) and value > 0:
+                    return int(value)
+        except Exception:
+            pass
+        return 0
+
     def _effective_assembly_token_cap(self) -> Optional[int]:
         """Return the active assembly cap, if any.
 
@@ -7247,8 +7264,23 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     self.context_length,
                 )
 
-        if not caps and self.context_length > 0 and self._config.window_reserve_tokens > 0:
-            fallback_cap = self.context_length - self._config.window_reserve_tokens
+        window = self.context_length
+        if window <= 0:
+            # t_f5e17a6c (2026-10-24): worker sessions never receive
+            # update_model(), so context_length stays 0, this method returned
+            # None, no assembly cap existed, forced-overflow recovery never
+            # engaged, and the compaction no-op could not even escalate to a
+            # WARNING — the session simply walked into the provider window.
+            # Fall back to the model window configured for the host.
+            window = self._assumed_context_window()
+            if window > 0 and not getattr(self, "_assumed_window_logged", False):
+                self._assumed_window_logged = True
+                logger.warning(
+                    "LCM context_length unknown (host never called update_model); "
+                    "assuming %d tokens from config for assembly-cap math", window)
+
+        if not caps and window > 0 and self._config.window_reserve_tokens > 0:
+            fallback_cap = window - self._config.window_reserve_tokens
             if fallback_cap > 0:
                 caps.append(fallback_cap)
 

@@ -337,6 +337,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("max_assembly_tokens", "LCM_MAX_ASSEMBLY_TOKENS", int),
     _EnvFieldSpec("reserve_tokens_floor", "LCM_RESERVE_TOKENS_FLOOR", int),
     _EnvFieldSpec("window_reserve_tokens", "LCM_WINDOW_RESERVE_TOKENS", int),
+    _EnvFieldSpec("assumed_context_length", "LCM_ASSUMED_CONTEXT_LENGTH", int),
     _EnvFieldSpec("custom_instructions", "LCM_CUSTOM_INSTRUCTIONS", str),
     _EnvFieldSpec("extraction_enabled", "LCM_EXTRACTION_ENABLED", bool),
     _EnvFieldSpec("extraction_model", "LCM_EXTRACTION_MODEL", str),
@@ -522,6 +523,15 @@ class LCMConfig:
     # session hit the provider hard limit. 0 disables the fallback and restores
     # the legacy "no cap unless configured" behavior.
     window_reserve_tokens: int = 8_192
+    # Model context window to assume when the host never calls update_model()
+    # (t_f5e17a6c follow-up, 2026-10-24). Measured on this host: an LCMEngine
+    # constructed inside a worker session has context_length == 0, so
+    # _effective_assembly_token_cap() returns None, no forced-overflow recovery
+    # ever engages, the no-op cannot even escalate to a WARNING, and the session
+    # dies at the provider window. Workers never call update_model() — nothing in
+    # any log shows one. When 0, the value is read from the Hermes config's
+    # model.context_length (131072 here) so no extra configuration is needed.
+    assumed_context_length: int = 0
 
     # -- Session and message filtering ---
     # Sessions to exclude from LCM storage entirely.
