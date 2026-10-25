@@ -352,6 +352,68 @@ class CompactionMixin:
             return False, "raw backlog outside fresh tail is below leaf chunk threshold"
         return True, "eligible raw backlog outside fresh tail"
 
+    def _compaction_noop_diagnostic(self, messages) -> Optional[str]:
+        """Counts that explain which gate refused a compaction pass.
+
+        Rate-limited to one line per session per interval; the sentinel file
+        ``$HERMES_HOME/state/lcm_noop_debug`` makes every no-op verbose. Never
+        raises: a diagnostic must not be able to break the compaction path.
+        """
+        try:
+            import os
+            import time as _time
+
+            sentinel = os.path.join(
+                os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes"),
+                "state",
+                "lcm_noop_debug",
+            )
+            verbose = os.path.exists(sentinel)
+            now = _time.monotonic()
+            last = float(getattr(self, "_last_noop_diagnostic_at", 0.0) or 0.0)
+            if not verbose and now - last < 60.0:
+                return None
+            self._last_noop_diagnostic_at = now
+            if not messages:
+                return "messages=0"
+            boundary = self._fresh_tail_boundary(messages)
+            anchor = self._leading_anchor_count(messages)
+            candidate = list(messages[anchor:boundary.start])
+            scaffold = 0
+            placeholders = 0
+            for msg in candidate:
+                try:
+                    if self._is_replayed_context_scaffold_message(msg):
+                        scaffold += 1
+                        continue
+                    text = text_content_for_pattern_matching(msg.get("content")) or ""
+                    if self._is_ignored_active_replay_placeholder(msg, text):
+                        placeholders += 1
+                except Exception:  # health: allow BLE001 -- diagnostic only
+                    continue
+            return (
+                "[messages=%d, fresh_tail=%d msgs/%d tokens (count_limit=%d token_limit=%d), "
+                "anchors=%d, candidate=%d msgs/%d tokens, scaffold=%d, placeholder=%d, "
+                "leaf_chunk=%d, dynamic_leaf=%s, threshold=%d]"
+                % (
+                    len(messages),
+                    boundary.count,
+                    boundary.tokens,
+                    boundary.count_limit,
+                    boundary.token_limit,
+                    anchor,
+                    len(candidate),
+                    count_messages_tokens(candidate),
+                    scaffold,
+                    placeholders,
+                    self._config.leaf_chunk_tokens,
+                    bool(self._config.dynamic_leaf_chunk_enabled),
+                    self.threshold_tokens,
+                )
+            )
+        except Exception:  # health: allow BLE001 -- diagnostic only
+            return None
+
     def _log_compaction_noop(
         self,
         noop_reason: str,
@@ -376,6 +438,23 @@ class CompactionMixin:
         if not rough and messages:
             rough = count_messages_tokens(messages)
         assembly_cap = self._effective_assembly_token_cap()
+        diagnostic = self._compaction_noop_diagnostic(messages)
+        # A no-op while the prompt is already over the compaction threshold is the
+        # runaway case: the host will re-ask every turn and the session climbs
+        # until the provider refuses. Escalate there too, not only at the
+        # assembly cap, and carry the counts that explain which gate refused.
+        over_threshold = bool(self.threshold_tokens > 0 and rough >= self.threshold_tokens)
+        if diagnostic is not None and over_threshold and not (
+            assembly_cap is not None and rough >= assembly_cap
+        ):
+            logger.warning(
+                "%s over the compaction threshold (%d tokens >= %d): %s — %s",
+                log_prefix,
+                rough,
+                self.threshold_tokens,
+                noop_reason,
+                diagnostic,
+            )
         if assembly_cap is not None and rough >= assembly_cap:
             tail_count = 0
             tail_tokens = 0
