@@ -377,6 +377,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("expansion_model", "LCM_EXPANSION_MODEL", str),
     _EnvFieldSpec("expansion_context_tokens", "LCM_EXPANSION_CONTEXT_TOKENS", int),
     _EnvFieldSpec("summary_timeout_ms", "LCM_SUMMARY_TIMEOUT_MS", int),
+    _EnvFieldSpec("pass_timeout_seconds", "LCM_PASS_TIMEOUT_SECONDS", float),
     _EnvFieldSpec("expansion_timeout_ms", "LCM_EXPANSION_TIMEOUT_MS", int),
     _EnvFieldSpec("database_path", "LCM_DATABASE_PATH", str),
     _EnvFieldSpec("embeddings_enabled", "LCM_EMBEDDINGS_ENABLED", bool),
@@ -632,6 +633,11 @@ class LCMConfig:
     # -- Timeouts ---
     summary_timeout_ms: int = 60_000
     expansion_timeout_ms: int = 120_000
+    # Wall-clock cap for ONE compaction pass, measured from the start of
+    # compress() (0 = no cap). A pass that cannot finish inside the cap is
+    # abandoned with reason "pass_timeout" instead of holding the session for
+    # the 214-476 s an unbounded local-model leaf pass has cost in practice.
+    pass_timeout_seconds: float = 0.0
 
     # -- Storage ---
     database_path: str = ""       # empty = HERMES_HOME/lcm.db; LCM_DATABASE_PATH may override

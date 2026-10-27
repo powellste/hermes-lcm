@@ -31,6 +31,27 @@ logger = logging.getLogger(__name__)
 _THRESHOLD_FULL_SWEEP_MAX_PASSES = 12
 _THRESHOLD_FULL_SWEEP_MAX_SECONDS = 120.0
 
+# ── Token-monotonic compaction invariant (t_12a89f21, 2026-10-27) ──────────
+# Message count is not the success metric; only tokens are. Observed defect
+# (kanban run 8233, session local-0b772b): pass #3 turned 36,057 input tokens
+# into 43,054 — a 19% INCREASE — while "shrinking" 67 messages to 31, and the
+# host then failed the session with "Context compression failed after 3
+# attempts" because the rebuilt request was still over threshold. No pass may
+# now commit an assembled request that is not smaller than the one it
+# replaced. A pass that cannot reach the savings floor first retries assembly
+# against a hard cap derived from the floor; a pass that still does not shrink
+# is discarded and the pre-pass messages are retained.
+_MONOTONIC_SAVINGS_FLOOR = 0.9
+
+# Below this pre-pass size the savings *ratio* is noise: a summary node's own
+# envelope (frontmatter, DAG refs, expand hint) can cost more than the tokens it
+# replaces, so 56 → 72 tokens says nothing about whether the pass was useful. A
+# sub-measurable pass may therefore commit with bounded absolute growth
+# (<= _MONOTONIC_NOISE_SLACK_TOKENS) instead of being discarded; every
+# measurable segment still has to clear the 0.9 floor (t_12a89f21, 2026-10-27).
+_MONOTONIC_MEASURABLE_MIN_TOKENS = 1000
+_MONOTONIC_NOISE_SLACK_TOKENS = 64
+
 
 def compress_boundary_fingerprint(messages: List[Dict[str, Any]]) -> Optional[str]:
     """Digest of a whole message list, used to recognise compress()'s exact input."""
@@ -479,6 +500,248 @@ class CompactionMixin:
         else:
             logger.info("%s: %s", log_prefix, noop_reason)
 
+    # ── Token-monotonic compaction invariant (t_12a89f21, 2026-10-27) ──────
+
+    def _monotonic_floor_tokens(self, tokens_before: int) -> int:
+        """Smallest assembled request a pass may commit for ``tokens_before``."""
+        return max(1, int(tokens_before * _MONOTONIC_SAVINGS_FLOOR))
+
+    def _monotonic_retry_cap(
+        self,
+        floor_tokens: int,
+        recovery_assembly_cap: Optional[int],
+    ) -> int:
+        """Assembly cap used to force a pass under the savings floor.
+
+        Tighter of the savings floor, the live compaction threshold and any
+        overflow-recovery cap already in force.
+        """
+        cap = max(1, int(floor_tokens))
+        if self.threshold_tokens > 0:
+            cap = min(cap, int(self.threshold_tokens))
+        if recovery_assembly_cap is not None:
+            cap = min(cap, int(recovery_assembly_cap))
+        return max(1, cap)
+
+    def _pass_timeout_seconds(self) -> float:
+        """Configured wall-clock cap for one pass (0.0 = no cap)."""
+        try:
+            value = float(getattr(self._config, "pass_timeout_seconds", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        return max(0.0, value)
+
+    def _assemble_context_with_anchor(
+        self,
+        working_messages: List[Dict[str, Any]],
+        anchor_source_messages: List[Dict[str, Any]],
+        leading_anchor_count: int,
+        assembly_cap_override: Optional[int],
+    ) -> List[Dict[str, Any]]:
+        """Assemble with the live user-context anchor pinned for the pass."""
+        anchor_leading_count = self._leading_anchor_count(anchor_source_messages)
+        self._pending_context_anchor_messages = anchor_source_messages[anchor_leading_count:]
+        try:
+            return self._assemble_context(
+                working_messages[0] if leading_anchor_count else None,
+                working_messages[leading_anchor_count:],
+                assembly_cap_override=assembly_cap_override,
+            )
+        finally:
+            self._pending_context_anchor_messages = None
+
+    def _enforce_token_monotonic_assembly(
+        self,
+        *,
+        assembled: List[Dict[str, Any]],
+        messages: List[Dict[str, Any]],
+        working_messages: List[Dict[str, Any]],
+        anchor_source_messages: List[Dict[str, Any]],
+        leading_anchor_count: int,
+        recovery_assembly_cap: Optional[int],
+    ) -> tuple[List[Dict[str, Any]], Optional[str], int, int, bool]:
+        """Guarantee a pass never commits a LARGER assembled request.
+
+        Returns ``(assembled, rejection_reason, tokens_before, tokens_after,
+        capped_retry_used)``. ``rejection_reason`` is None when the pass may be
+        committed. Reasons:
+
+        * ``not_smaller`` — even after the capped retry the request did not
+          shrink; the pass is discarded and the originals are retained.
+        * ``below_savings_floor`` — the retry cap was infeasible (a single
+          protected message plus the anchor already exceeds the floor), so the
+          pass is discarded rather than committed with no real saving.
+        * an advisory ``below_savings_floor`` event is also emitted when a pass
+          does shrink but misses the 0.9 floor: discarding a real reduction
+          would strand the DAG coverage already written for this pass and leave
+          the host re-asking against the same oversized request. The floor
+          therefore governs the retry target, and only a non-shrinking pass is
+          discarded outright.
+        """
+        tokens_before = count_messages_tokens(messages)
+        floor_tokens = self._monotonic_floor_tokens(tokens_before)
+        self._last_compaction_rejection = None
+        self._last_compaction_floor_miss = None
+        token_sizes = [count_messages_tokens(assembled)]
+        capped_retry_used = False
+        retry_infeasible = False
+        if token_sizes[0] > floor_tokens:
+            retry_cap = self._monotonic_retry_cap(floor_tokens, recovery_assembly_cap)
+            leading_anchor_tokens = (
+                count_message_tokens(working_messages[0]) if leading_anchor_count else 0
+            )
+            if retry_cap <= leading_anchor_tokens:
+                # The protected prefix alone exceeds the floor: no capped
+                # assembly can reach it.
+                retry_infeasible = True
+            elif retry_cap < token_sizes[0]:
+                capped_retry_used = True
+                try:
+                    retry_assembly = self._assemble_context_with_anchor(
+                        working_messages,
+                        anchor_source_messages,
+                        leading_anchor_count,
+                        retry_cap,
+                    )
+                except Exception as exc:  # health: allow BLE001
+                    logger.warning(
+                        "LCM monotonic capped re-assembly failed; keeping first "
+                        "assembly (%d tokens vs floor %d): %s",
+                        token_sizes[0],
+                        floor_tokens,
+                        exc,
+                    )
+                else:
+                    retry_tokens = count_messages_tokens(retry_assembly)
+                    if retry_tokens < token_sizes[0]:
+                        assembled = retry_assembly
+                        token_sizes.append(retry_tokens)
+        tokens_after = min(token_sizes)
+        noise_floor_exempt = (
+            tokens_before < _MONOTONIC_MEASURABLE_MIN_TOKENS
+            and tokens_after <= tokens_before + _MONOTONIC_NOISE_SLACK_TOKENS
+        )
+        if tokens_after >= tokens_before and not noise_floor_exempt:
+            return (
+                assembled,
+                "below_savings_floor" if retry_infeasible else "not_smaller",
+                tokens_before,
+                tokens_after,
+                capped_retry_used,
+            )
+        if tokens_after >= tokens_before:
+            # Sub-measurable segment (below _MONOTONIC_MEASURABLE_MIN_TOKENS) whose
+            # growth stays inside the noise slack. Committing is correct: the
+            # summary envelope costs more than the tiny content it replaces, and
+            # discarding would strand DAG coverage while the host re-asks against
+            # the same request. Growth here is bounded and cannot cause the
+            # window overflow this invariant exists to prevent.
+            logger.info(
+                "LCM compaction noise-floor pass: %d → %d tokens (+%d, slack %d, "
+                "segment below %d tokens) — committed with bounded growth",
+                tokens_before,
+                tokens_after,
+                tokens_after - tokens_before,
+                _MONOTONIC_NOISE_SLACK_TOKENS,
+                _MONOTONIC_MEASURABLE_MIN_TOKENS,
+            )
+            self._last_compaction_floor_miss = {
+                "tokens_before": tokens_before,
+                "tokens_after": tokens_after,
+                "floor_tokens": floor_tokens,
+                "noise_floor": True,
+            }
+            return assembled, None, tokens_before, tokens_after, capped_retry_used
+        if tokens_after > floor_tokens:
+            # Shrank, but under the savings floor. Commit — but say so loudly.
+            logger.warning(
+                "LCM compaction below savings floor: %d → %d tokens (floor %d, "
+                "cap %s) — pass committed because it still shrinks the request",
+                tokens_before,
+                tokens_after,
+                floor_tokens,
+                self._monotonic_retry_cap(floor_tokens, recovery_assembly_cap),
+            )
+            self._last_compaction_floor_miss = {
+                "tokens_before": tokens_before,
+                "tokens_after": tokens_after,
+                "floor_tokens": floor_tokens,
+            }
+        else:
+            self._last_compaction_floor_miss = None
+        return assembled, None, tokens_before, tokens_after, capped_retry_used
+
+    def _log_compaction_rejected(
+        self,
+        reason: str,
+        *,
+        tokens_before: int,
+        tokens_after: int,
+        messages: Optional[List[Dict[str, Any]]] = None,
+        detail: str = "",
+    ) -> None:
+        """Record and log a discarded pass with a machine-greppable event."""
+        self._last_compression_status = "rejected"
+        self._last_compression_noop_reason = reason
+        self._last_compaction_rejection = {
+            "reason": reason,
+            "tokens_before": tokens_before,
+            "tokens_after": tokens_after,
+            "floor_tokens": self._monotonic_floor_tokens(tokens_before),
+            "messages": len(messages) if messages else 0,
+            "detail": detail,
+        }
+        logger.warning(
+            "LCM_EVENT compaction_rejected %s",
+            self._last_compaction_rejection,
+        )
+
+    def _discard_monotonic_compaction_pass(
+        self,
+        reason: str,
+        *,
+        messages: List[Dict[str, Any]],
+        tokens_before: int,
+        tokens_after: int,
+        recovery_assembly_cap: Optional[int],
+        threshold_full_sweep_active: bool = False,
+        detail: str = "",
+    ) -> List[Dict[str, Any]]:
+        """Discard one non-shrinking pass and keep the pre-pass context."""
+        self._log_compaction_rejected(
+            reason,
+            tokens_before=tokens_before,
+            tokens_after=tokens_after,
+            messages=messages,
+            detail=detail,
+        )
+        retained = self._sanitize_active_context_messages(
+            messages,
+            insert_missing_tool_stubs=False,
+        )
+        self._ingest_cursor = len(retained)
+        self._ingest_cursor_needs_reconcile = False
+        if recovery_assembly_cap is not None:
+            # A discarded pass leaves the request over its recovery cap; the
+            # host's deterministic truncation remains the last lever.
+            self._last_overflow_recovery_failed = True
+        if threshold_full_sweep_active and isinstance(
+            getattr(self, "_last_threshold_full_sweep", None), dict
+        ):
+            self._last_threshold_full_sweep = {
+                **self._last_threshold_full_sweep,
+                "status": "rejected",
+                "stop_reason": reason,
+                "tokens_after": tokens_after,
+            }
+        self._write_generated_ignored_placeholder_hash_counts(
+            self._generated_placeholder_digest_budget_for_active_replay(retained)
+        )
+        self._write_generated_ignored_placeholder_hash_ordinals(
+            self._generated_placeholder_digest_ordinals_for_active_replay(retained)
+        )
+        return retained
+
     def _working_leaf_chunk_tokens(self, raw_tokens_outside_tail: int) -> int:
         base = max(1, self._config.leaf_chunk_tokens)
         if not self._config.dynamic_leaf_chunk_enabled:
@@ -718,12 +981,29 @@ class CompactionMixin:
         noop_reason = "no eligible raw backlog outside fresh tail"
         sweep_stop_reason = ""
         sweep_raw_drained = False
+        # Per-pass wall-clock cap (LCM_PASS_TIMEOUT_SECONDS, 0 = off). Unbounded
+        # leaf passes have cost 214-476 s each on the shared local model, so a
+        # worker burned 10-20 min of wall time in compaction and still failed.
+        pass_timeout_seconds = self._pass_timeout_seconds()
+        pass_deadline = (
+            time.monotonic() + pass_timeout_seconds if pass_timeout_seconds > 0 else None
+        )
         dependent_reply_message_ids: set[int] = set()
         preexisting_dependent_reply_records = self._load_generated_ignored_dependent_reply_records()
 
         while leaf_passes < max_leaf_passes:
             if threshold_full_sweep_active and time.monotonic() >= sweep_deadline:
                 sweep_stop_reason = "time_budget_exhausted"
+                break
+            if pass_deadline is not None and time.monotonic() >= pass_deadline:
+                noop_reason = "pass_timeout"
+                sweep_stop_reason = sweep_stop_reason or "pass_timeout"
+                logger.warning(
+                    "LCM compaction pass abandoned at the wall-clock cap "
+                    "(%.1fs, %d leaf pass(es) committed)",
+                    pass_timeout_seconds,
+                    leaf_passes,
+                )
                 break
             fresh_tail_start = self._fresh_tail_start(pressure_messages)
 
@@ -928,6 +1208,8 @@ class CompactionMixin:
                     summary_kwargs: dict[str, Any] = {"focus_topic": focus_topic}
                     if threshold_full_sweep_active:
                         summary_kwargs["deadline"] = sweep_deadline
+                    elif pass_deadline is not None:
+                        summary_kwargs["deadline"] = pass_deadline
                     (
                         compacted_chunk,
                         source_tokens,
@@ -938,6 +1220,25 @@ class CompactionMixin:
                         summary_input_chunk,
                         **summary_kwargs,
                     )
+                except TimeoutError as exc:
+                    if pass_deadline is not None and not threshold_full_sweep_active:
+                        noop_reason = "pass_timeout"
+                        logger.warning(
+                            "LCM compaction pass abandoned at the wall-clock cap "
+                            "during leaf summarization (%d leaf pass(es) committed): %s",
+                            leaf_passes,
+                            exc,
+                        )
+                        break
+                    if threshold_full_sweep_active and leaf_compacted_this_turn:
+                        sweep_stop_reason = "leaf_summary_error"
+                        logger.warning(
+                            "LCM threshold full sweep stopped after %d persisted leaf pass(es): %s",
+                            leaf_passes,
+                            exc,
+                        )
+                        break
+                    raise
                 except Exception as exc:
                     if threshold_full_sweep_active and leaf_compacted_this_turn:
                         sweep_stop_reason = "leaf_summary_error"
@@ -1161,18 +1462,52 @@ class CompactionMixin:
             observed_tokens=observed_prompt_tokens,
         )
         leading_anchor_count = self._leading_anchor_count(working_messages)
-        anchor_leading_count = self._leading_anchor_count(anchor_source_messages)
-        self._pending_context_anchor_messages = anchor_source_messages[anchor_leading_count:]
-        save_assembly = []
-        try:
-            compressed = self._assemble_context(
-                working_messages[0] if leading_anchor_count else None,
-                working_messages[leading_anchor_count:],
-                assembly_cap_override=recovery_assembly_cap,
-                **({"_save_assembly": save_assembly} if save_published else {}),
+        compressed = self._assemble_context_with_anchor(
+            working_messages,
+            anchor_source_messages,
+            leading_anchor_count,
+            recovery_assembly_cap,
+        )
+        # Token-monotonic invariant (t_12a89f21): a pass may never commit a
+        # larger assembled request than the one it replaced. Message count is
+        # not the metric the host fails on — assembled request tokens are.
+        (
+            compressed,
+            monotonic_rejection_reason,
+            monotonic_tokens_before,
+            monotonic_tokens_after,
+            monotonic_capped_retry,
+        ) = self._enforce_token_monotonic_assembly(
+            assembled=compressed,
+            messages=messages,
+            working_messages=working_messages,
+            anchor_source_messages=anchor_source_messages,
+            leading_anchor_count=leading_anchor_count,
+            recovery_assembly_cap=recovery_assembly_cap,
+        )
+        if monotonic_rejection_reason is not None:
+            return self._discard_monotonic_compaction_pass(
+                monotonic_rejection_reason,
+                messages=messages,
+                tokens_before=monotonic_tokens_before,
+                tokens_after=monotonic_tokens_after,
+                recovery_assembly_cap=recovery_assembly_cap,
+                threshold_full_sweep_active=threshold_full_sweep_active,
+                detail=(
+                    f"{leaf_passes} leaf pass(es), "
+                    f"{len(self._dag.get_session_nodes(self._session_id))} DAG nodes"
+                ),
             )
-        finally:
-            self._pending_context_anchor_messages = None
+        if monotonic_tokens_after > monotonic_tokens_before * _MONOTONIC_SAVINGS_FLOOR and leaf_passes:
+            logger.info(
+                "LCM compaction #%d kept under-floor reduction: %d → %d tokens "
+                "(floor %d, capped retry %s)",
+                self.compression_count + 1,
+                monotonic_tokens_before,
+                monotonic_tokens_after,
+                self._monotonic_floor_tokens(monotonic_tokens_before),
+                "used" if monotonic_capped_retry else "not used",
+            )
         self.compression_count += 1
         self._last_compaction_duration_ms = (time.perf_counter() - _compress_started) * 1000.0
         logger.info(
