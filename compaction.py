@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional
 import hashlib
 import json
 
+from . import progress_telemetry
 from .dag import SummaryNode
 from .message_content import text_content_for_pattern_matching
 from .sanitize import _contains_sensitive_redaction
@@ -774,12 +775,20 @@ class CompactionMixin:
         """Run compaction and leave a terminal public status on every failure."""
         try:
             self._compress_boundary_marker = None
-            result = self._compress_impl(
-                messages,
+            # Publish this attempt's engine-side progress (t_d8329461): without it the host's one
+            # ``context compression attempt telemetry`` line logs the bare seed on this path and a
+            # stalled pass cannot be told from a working one.
+            with progress_telemetry.attempt_scope(
+                self,
                 current_tokens=current_tokens,
-                focus_topic=focus_topic,
-                force=force,
-            )
+                messages=messages,
+            ):
+                result = self._compress_impl(
+                    messages,
+                    current_tokens=current_tokens,
+                    focus_topic=focus_topic,
+                    force=force,
+                )
             self._remember_compress_boundary(messages, result)
             return result
         except BaseException:
@@ -1183,6 +1192,7 @@ class CompactionMixin:
                 )
                 _level = 0
                 _rescue_attempts = 0
+                _chunk_summary_ms: Optional[int] = None
             else:
                 # Pre-compaction extraction: best-effort, never blocks compaction.
                 # Use the same dependency-filtered view as summarization so ignored
@@ -1204,6 +1214,7 @@ class CompactionMixin:
                 ):
                     self._schedule_pre_compaction_assertions(summary_input_chunk)
 
+                _chunk_started_at = time.monotonic()
                 try:
                     summary_kwargs: dict[str, Any] = {"focus_topic": focus_topic}
                     if threshold_full_sweep_active:
@@ -1220,6 +1231,7 @@ class CompactionMixin:
                         summary_input_chunk,
                         **summary_kwargs,
                     )
+                    _chunk_summary_ms = int((time.monotonic() - _chunk_started_at) * 1000)
                 except TimeoutError as exc:
                     if pass_deadline is not None and not threshold_full_sweep_active:
                         noop_reason = "pass_timeout"
@@ -1307,6 +1319,9 @@ class CompactionMixin:
             pressure_messages = pressure_messages[:leading_anchor_count] + pressure_remaining_messages
             leaf_compacted_this_turn = True
             leaf_passes += 1
+            progress_telemetry.note_leaf_pass_committed(
+                self, level=_level, duration_ms=_chunk_summary_ms
+            )
             estimated_active_tokens = max(0, estimated_active_tokens - source_tokens + summary_tokens)
 
             if threshold_full_sweep_active:
