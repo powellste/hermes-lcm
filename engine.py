@@ -7220,7 +7220,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         if configured > 0:
             return configured
         try:
-            from lcm_plugin.config import _load_hermes_config_yaml
+            from .config import _load_hermes_config_yaml
             cfg = _load_hermes_config_yaml() or {}
             model_cfg = cfg.get("model") if isinstance(cfg, dict) else None
             if isinstance(model_cfg, dict):

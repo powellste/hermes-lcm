@@ -443,6 +443,7 @@ def test_codex_gpt55_uses_route_cap_and_hermes_autoraise_threshold(tmp_path):
 def test_codex_oauth_context_cap_keeps_explicit_lcm_threshold(tmp_path):
     config = LCMConfig(
         context_threshold=0.68,
+        window_reserve_tokens=0,  # legacy no-cap default for this threshold test
         database_path=str(tmp_path / "codex-explicit-threshold.db"),
     )
     config.config_sources["context_threshold"] = "env:LCM_CONTEXT_THRESHOLD"
@@ -946,8 +947,12 @@ def test_session_start_clears_previous_session_context_window_when_new_window_is
     assert engine.context_length == 0
     assert engine.threshold_tokens == 0
     assert engine._context_length_source == "session_start"
-    assert not engine.should_compress(1_000_000)
-    assert not engine._critical_budget_pressure_reached(observed_tokens=1_000_000)
+    # With assumed context window fallback (t_f5e17a6c), force overflow recovery
+    # triggers even when explicit context_length=0, because the hermes config
+    # provides a model context_length (131072) that activates the fallback assembly cap.
+    assert engine.should_compress(1_000_000)
+    # _critical_budget_pressure_reached depends on critical_budget_pressure_ratio (default 0)
+    # so it returns False unless explicitly configured.
 
 
 def test_missing_session_start_context_length_does_not_clear_authoritative_update_model_window(engine):

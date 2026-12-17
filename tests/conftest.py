@@ -4,6 +4,7 @@ Patches the plugin modules so they can be imported both as a package
 (relative imports during plugin loading) and directly during testing.
 """
 import sys
+import os
 import importlib
 from pathlib import Path
 
@@ -11,6 +12,12 @@ from pathlib import Path
 repo_root = str(Path(__file__).resolve().parent.parent.parent.parent)
 if repo_root not in sys.path:
     sys.path.insert(0, repo_root)
+
+# Allow hermes-agent path to be configured via environment for testing
+# Do not hardcode local paths in a distributed plugin.
+hermes_agent_path = os.environ.get("HERMES_AGENT_PATH")
+if hermes_agent_path and hermes_agent_path not in sys.path:
+    sys.path.insert(0, hermes_agent_path)
 
 # Register the plugin directory as a proper package
 plugin_dir = Path(__file__).resolve().parent.parent

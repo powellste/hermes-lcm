@@ -538,6 +538,8 @@ class CompactionMixin:
         anchor_source_messages: List[Dict[str, Any]],
         leading_anchor_count: int,
         assembly_cap_override: Optional[int],
+        *,
+        _save_assembly: _SaveAssembly | None = None,
     ) -> List[Dict[str, Any]]:
         """Assemble with the live user-context anchor pinned for the pass."""
         anchor_leading_count = self._leading_anchor_count(anchor_source_messages)
@@ -547,6 +549,7 @@ class CompactionMixin:
                 working_messages[0] if leading_anchor_count else None,
                 working_messages[leading_anchor_count:],
                 assembly_cap_override=assembly_cap_override,
+                _save_assembly=_save_assembly,
             )
         finally:
             self._pending_context_anchor_messages = None
@@ -1477,11 +1480,13 @@ class CompactionMixin:
             observed_tokens=observed_prompt_tokens,
         )
         leading_anchor_count = self._leading_anchor_count(working_messages)
+        save_assembly = []
         compressed = self._assemble_context_with_anchor(
             working_messages,
             anchor_source_messages,
             leading_anchor_count,
             recovery_assembly_cap,
+            **({"_save_assembly": save_assembly} if save_published else {}),
         )
         # Token-monotonic invariant (t_12a89f21): a pass may never commit a
         # larger assembled request than the one it replaced. Message count is

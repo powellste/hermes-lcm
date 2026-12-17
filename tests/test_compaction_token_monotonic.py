@@ -166,14 +166,14 @@ def test_growing_assembly_is_capped_down_by_the_savings_floor(tmp_path, monkeypa
         seen_caps = []
         original_assemble = engine._assemble_context_with_anchor
 
-        def _tracking_assemble(working_messages, anchor_source, leading_anchor_count, cap):
+        def _tracking_assemble(working_messages, anchor_source, leading_anchor_count, cap, *, _save_assembly=None):
             seen_caps.append(cap)
             if cap is None:
                 # Simulate the observed growth: no cap -> summary + tail is
                 # bigger than the request it replaced.
                 return list(messages) + [{"role": "assistant", "content": "SUMMARY " * 3_000}]
             return original_assemble(
-                working_messages, anchor_source, leading_anchor_count, cap
+                working_messages, anchor_source, leading_anchor_count, cap, _save_assembly=_save_assembly
             )
 
         monkeypatch.setattr(engine, "_assemble_context_with_anchor", _tracking_assemble)
