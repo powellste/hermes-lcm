@@ -72,8 +72,6 @@ class PlaceholderLedgerMixin:
             )
         if not match:
             return False
-        if self._current_compress_store_ids_by_message_id.get(id(msg)) is not None:
-            return False
         digest = match.group(1)
         hashes = getattr(self, "_generated_ignored_active_replay_placeholder_hashes", set())
         if digest in hashes:
@@ -81,6 +79,11 @@ class PlaceholderLedgerMixin:
         if digest in self._load_generated_ignored_placeholder_hashes():
             self._generated_ignored_active_replay_placeholder_hashes = set(hashes) | {digest}
             return True
+        # Digest not in generated hashes - could be a false positive (user message
+        # that coincidentally looks like a placeholder). If it has a store_id, it's
+        # a real stored message, not a generated placeholder.
+        if self._current_compress_store_ids_by_message_id.get(id(msg)) is not None:
+            return False
         return False
 
     def _ignored_placeholder_metadata_key(self) -> str:
